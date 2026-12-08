@@ -59,6 +59,22 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Path to cohort evaluation JSON file",
     )
     eval_cmd.add_argument("--probe-samples", type=int, default=300, help="Synthetic routing probe sample count")
+
+    receipt_cmd = subparsers.add_parser("receipt", help="Issue or replay the idempotent scheduling recommendation receipt")
+    receipt_cmd.add_argument("--order-id", required=True, help="Calibration order ID (idempotency key)")
+    receipt_cmd.add_argument("--clerk", default="CLK-01", help="Intake clerk ID")
+    receipt_cmd.add_argument("--scope", default="热工校准 0.1级 ISO17025", help="Raw ISO-17025 metrology scope description")
+    receipt_cmd.add_argument("--instrument-tag", default="INS-STD-001", help="Instrument asset tag")
+    receipt_cmd.add_argument("--requested-at", default="2026-12-08T03:00:00Z", help="ISO-8601 request timestamp")
+    receipt_cmd.add_argument("--urgency", default="NORMAL", choices=["NORMAL", "EXPEDITED", "EMERGENCY"])
+    receipt_cmd.add_argument("--now", default=None, help="Dispatch clock (ISO-8601 or epoch seconds) for deterministic decisions")
+    receipt_cmd.add_argument("--now-epoch", type=int, default=None, help="Dispatch clock as UTC epoch seconds")
+    receipt_cmd.add_argument("--accept-deadline-at", default=None, help="Explicit acceptance deadline (ISO-8601 or epoch)")
+    receipt_cmd.add_argument("--idempotency-key", default=None, help="Optional client idempotency key")
+    receipt_cmd.add_argument("--retest-rate", type=float, default=0.03, help="Observed retest failure rate")
+    receipt_cmd.add_argument("--logits", default="3.4,0.2,-1.1", help="Comma-separated ranking logits")
+    receipt_cmd.add_argument("--features", default="0.2,-0.1,0.3", help="Comma-separated telemetry Z features")
+    receipt_cmd.add_argument("--get", action="store_true", help="Fetch the stored receipt instead of issuing")
     return parser
 
 
@@ -90,6 +106,36 @@ def _run_breaker(pipeline: CalibrationPipeline, args: argparse.Namespace) -> dic
     )
     verdict = pipeline.breaker.evaluate(signal)
     return verdict.to_dict()
+
+
+def _run_receipt(pipeline: CalibrationPipeline, args: argparse.Namespace) -> dict[str, Any]:
+    if getattr(args, "get", False):
+        receipt = pipeline.get_dispatch_receipt(args.order_id)
+        if receipt is None:
+            raise FileNotFoundError(f"dispatch receipt not found for order: {args.order_id}")
+        return {"found": True, "order_id": args.order_id, "receipt": receipt}
+    payload = {
+        "order_id": args.order_id,
+        "clerk_id": args.clerk,
+        "instrument_tag": args.instrument_tag,
+        "raw_scope_text": args.scope,
+        "requested_at": args.requested_at,
+        "urgency_tier": args.urgency,
+        "telemetry_features": list(_parse_float_csv(args.features)),
+    }
+    kwargs: dict[str, Any] = {
+        "observed_retest_rate": args.retest_rate,
+        "logits": _parse_float_csv(args.logits),
+    }
+    if args.now is not None:
+        kwargs["now"] = args.now
+    if args.now_epoch is not None:
+        kwargs["now_epoch"] = args.now_epoch
+    if args.accept_deadline_at is not None:
+        kwargs["accept_deadline_at"] = args.accept_deadline_at
+    if args.idempotency_key is not None:
+        kwargs["idempotency_key"] = args.idempotency_key
+    return pipeline.issue_dispatch_receipt(payload, **kwargs)
 
 
 def _run_eval(pipeline: CalibrationPipeline, args: argparse.Namespace) -> dict[str, Any]:
@@ -128,7 +174,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 output = pipe.run_degraded_workflow()
         else:
             db_target = args.db_path
-            if db_target is None and args.command in {"demo", "assign", "breaker", "eval"}:
+            if db_target is None and args.command in {"demo", "assign", "breaker", "eval", "receipt"}:
                 with tempfile.TemporaryDirectory(prefix="lab_calib_cli_") as tmp_dir:
                     pipe = CalibrationPipeline(
                         db_path=Path(tmp_dir) / "cli.sqlite3",
@@ -157,6 +203,8 @@ def _dispatch_subcommand(pipeline: CalibrationPipeline, args: argparse.Namespace
         return _run_breaker(pipeline, args)
     if args.command == "eval":
         return _run_eval(pipeline, args)
+    if args.command == "receipt":
+        return _run_receipt(pipeline, args)
     raise ValueError(f"unsupported command: {args.command}")
 
 

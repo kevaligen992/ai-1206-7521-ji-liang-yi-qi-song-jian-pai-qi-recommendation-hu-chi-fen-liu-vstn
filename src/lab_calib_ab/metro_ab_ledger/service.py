@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import tempfile
 import threading
 from datetime import datetime, timezone
@@ -53,6 +54,97 @@ class MetrologyAbLedger:
                 self._config_hash = str(new_config_hash)
             return evicted
 
+    def _record_from_row(self, row: Any) -> LedgerRecord:
+        return LedgerRecord(
+            seq_id=int(row["seq_id"]),
+            event_type=str(row["event_type"]),
+            order_id=str(row["order_id"]),
+            exp_code=str(row["exp_code"]),
+            assigned_arm=str(row["assigned_arm"]),
+            config_hash=str(row["config_hash"]),
+            payload_json=str(row["payload_json"]),
+            prev_digest=str(row["prev_digest"]),
+            entry_digest=str(row["entry_digest"]),
+            created_at=str(row["created_at"]),
+        )
+
+    def insert_event_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        event_type: str,
+        order_id: str,
+        exp_code: str,
+        assigned_arm: str,
+        config_hash: str,
+        payload: dict[str, Any] | None = None,
+        created_at: str | None = None,
+    ) -> LedgerRecord:
+        """Append a hash-chained row on a caller-owned BEGIN IMMEDIATE connection.
+
+        The caller owns the surrounding transaction so the receipt row and the
+        ledger row commit atomically, guaranteeing exactly one 分流台账 entry
+        per order even under concurrent submission or disconnected retry.
+        """
+        payload_str = json.dumps(payload or {}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        entry_created_at = created_at or _now_utc_iso()
+        tail = conn.execute(
+            "SELECT entry_digest FROM calib_audit_chain ORDER BY seq_id DESC LIMIT 1;"
+        ).fetchone()
+        prev_digest = str(tail["entry_digest"]) if tail is not None else GENESIS_CHAIN_DIGEST
+        entry_digest = compute_chain_digest(
+            event_type=event_type,
+            order_id=order_id,
+            exp_code=exp_code,
+            assigned_arm=assigned_arm,
+            config_hash=config_hash,
+            payload_json=payload_str,
+            prev_digest=prev_digest,
+        )
+        cur = conn.execute(
+            """
+            INSERT INTO calib_audit_chain (
+                event_type, order_id, exp_code, assigned_arm,
+                config_hash, payload_json, prev_digest, entry_digest, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                event_type,
+                order_id,
+                exp_code,
+                assigned_arm,
+                config_hash,
+                payload_str,
+                prev_digest,
+                entry_digest,
+                entry_created_at,
+            ),
+        )
+        return LedgerRecord(
+            seq_id=int(cur.lastrowid),
+            event_type=event_type,
+            order_id=order_id,
+            exp_code=exp_code,
+            assigned_arm=assigned_arm,
+            config_hash=config_hash,
+            payload_json=payload_str,
+            prev_digest=prev_digest,
+            entry_digest=entry_digest,
+            created_at=entry_created_at,
+        )
+
+    def get_record(self, seq_id: int) -> LedgerRecord | None:
+        """Fetch a single chain record by primary key, or None when absent."""
+        with self.storage.read_session() as conn:
+            row = conn.execute(
+                """
+                SELECT seq_id, event_type, order_id, exp_code, assigned_arm,
+                       config_hash, payload_json, prev_digest, entry_digest, created_at
+                FROM calib_audit_chain WHERE seq_id = ?;
+                """,
+                (int(seq_id),),
+            ).fetchone()
+        return self._record_from_row(row) if row is not None else None
+
     def append_event(
         self,
         event_type: str,
@@ -63,56 +155,19 @@ class MetrologyAbLedger:
         payload: dict[str, Any] | None = None,
     ) -> LedgerRecord:
         """Append a new hash-chained record inside an immediate SQLite WAL transaction."""
-        payload_str = json.dumps(payload or {}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        created_at = _now_utc_iso()
         with self.storage.begin_immediate_tx() as conn:
-            tail = conn.execute(
-                "SELECT entry_digest FROM calib_audit_chain ORDER BY seq_id DESC LIMIT 1;"
-            ).fetchone()
-            prev_digest = str(tail["entry_digest"]) if tail is not None else GENESIS_CHAIN_DIGEST
-            entry_digest = compute_chain_digest(
+            ledger_rec = self.insert_event_in_tx(
+                conn,
                 event_type=event_type,
                 order_id=order_id,
                 exp_code=exp_code,
                 assigned_arm=assigned_arm,
                 config_hash=config_hash,
-                payload_json=payload_str,
-                prev_digest=prev_digest,
+                payload=payload,
             )
-            cur = conn.execute(
-                """
-                INSERT INTO calib_audit_chain (
-                    event_type, order_id, exp_code, assigned_arm,
-                    config_hash, payload_json, prev_digest, entry_digest, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
-                """,
-                (
-                    event_type,
-                    order_id,
-                    exp_code,
-                    assigned_arm,
-                    config_hash,
-                    payload_str,
-                    prev_digest,
-                    entry_digest,
-                    created_at,
-                ),
-            )
-            seq_id = int(cur.lastrowid)
         with self._lock:
             self._summary_cache.clear()
-        return LedgerRecord(
-            seq_id=seq_id,
-            event_type=event_type,
-            order_id=order_id,
-            exp_code=exp_code,
-            assigned_arm=assigned_arm,
-            config_hash=config_hash,
-            payload_json=payload_str,
-            prev_digest=prev_digest,
-            entry_digest=entry_digest,
-            created_at=created_at,
-        )
+        return ledger_rec
 
     def fetch_records(self, limit: int = 200, offset: int = 0) -> list[LedgerRecord]:
         if limit <= 0 or offset < 0:

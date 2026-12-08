@@ -30,3 +30,12 @@
 - **存储路径不可写降级**：当配置的 SQLite 路径父目录被普通文件阻塞或无法创建时，`calib_wal_db` 自动切换至系统临时目录下的隔离兜底库，并在返回元信息中标注 `degraded=True` 与降级原因。
 - **极端数值稳定性**：logits 在温度缩放后先减最大值再指数化；Welford 累加器使用在线增量 `delta` 与非负 `M2`，并在 `sqrt(variance + eps)` 内部加入平滑项。
 - **乐观并发冲突控制**：注册中心写事务采用 `BEGIN IMMEDIATE` 显式校验 `expected_version`，版本号不匹配立即回滚并抛出 `VersionConflictError`（HTTP 接口映射为 `409 Conflict`）。
+
+## 4. 排期推荐回执：幂等签发、版本钉扎与换版碰撞决策
+
+`dispatch_receipt` 子包在派单接口之上提供“一单一份回执”的强一致语义，依赖方向仍为 DAG：它复用 `metro_req_router`（清洗/窗口/分桶）、`cert_mutex_matrix`（全序仲裁）、`retest_breaker_gate`（熔断/OOD）、`calib_exp_registry`（当前版本与切换）与 `metro_ab_ledger`（哈希链），自身只新增 `calib_dispatch_receipts` 表与签发编排。
+
+- **恰好一次入账**：签发在单个 `BEGIN IMMEDIATE` 事务内完成“查既有回执 → 重读注册表并决策 → 写哈希链 `DISPATCH_RECEIPT` 行 → 写回执行”。`order_id` UNIQUE 与 `idempotency_key` 部分唯一索引构成跨线程/跨进程兜底；存储层可重入 RLock 串行化同实例事务，竞争落败方捕获 `IntegrityError` 后回读原回执并标记 `replayed=true`，绝不追加第二条台账。
+- **签发前有效性闸门**：决策以签发业务时钟（可注入 `now/now_epoch`）重做半开窗口与桶判定，并对仲裁胜出实验执行熔断评估；注册表状态非 `ACTIVE`、窗口失效、桶漂移或熔断触发的候选进入 `disqualify_reasons`，对应试验排期不会写入回执 `plan`。
+- **版本钉扎与原案兑现**：回执的 `plan` 与 `config_hash/experiment_version` 在签发时冻结，回执行只插入不更新；后续 `TRIP/ROLLBACK/register_experiment` 换版只产生新 `config_hash` 与新台账行。`fulfill_receipt` 取回原计划并交叉校验台账行摘要与哈希，保证“已签发回执按原方案兑现、台账沿用原版归因”。
+- **时限 × 可用性碰撞矩阵**：接单时限由显式 `accept_deadline_at` 或 `requested_at + urgency SLA`（`configs/dispatch_receipt_policy.json`）解析。时限已过的急单一律 `RESCHEDULED` 到网格对齐的未来常规时隙；时限内且仍有可用试验则 `TRIAL_ISSUED`（避免把换版碰撞中的在途单一刀切转常规而损失试验样本）；无可用试验时安全回切 `CONTROL_FALLBACK`。决策全量候选与熔断/路由快照存入 `decision_json`，可审计、可复算。

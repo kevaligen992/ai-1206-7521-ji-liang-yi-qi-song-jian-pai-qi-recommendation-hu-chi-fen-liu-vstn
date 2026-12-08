@@ -16,6 +16,7 @@
 6. `calib_exp_registry`：基于 SQLite WAL `BEGIN IMMEDIATE` 与 `expected_version` 乐观锁管理实验发版、熔断与回滚；状态变更后刷新 `config_hash` 并同步失效下游三个缓存模块。
 7. `metro_ab_ledger`：持久化 SHA-256 哈希链分流与熔断凭证流水，支持链条完整性校验、`config_hash` 摘要缓存与临时文件 `flush + os.fsync + os.replace` 原子 JSON 导出。
 8. `calib_guard_eval`：离线开展温度敏感度扫描、SRM 分桶均匀性校准、候选顺序置换不变性验证与 OOD 拒判探针评估。
+9. `dispatch_receipt`：在派单接口为每张工单签发**排期推荐回执**。回执行与哈希链台账在同一 `BEGIN IMMEDIATE` 事务提交并以 `order_id` UNIQUE 幂等，同单并发提交/断线重试只回放原回执、不重复记台账；签发前按最新注册表与熔断结论复核试验排期，熔断/规则更新后失效的试验不得发出；回执钉扎 `experiment_version/config_hash/plan`，实验切换后仍按原方案兑现、台账沿用原版归因；换版撞派单时按“接单时限 × 仍可用试验排期”矩阵决策 `TRIAL_ISSUED`（时限内有可用试验，保样本）/ `RESCHEDULED`（急单过时限，改约常规时隙）/ `CONTROL_FALLBACK`（无可用试验，回切对照常规排期）。策略见 `configs/dispatch_receipt_policy.json`。
 
 ## 快速运行
 
@@ -31,6 +32,8 @@ PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py" -v
 PYTHONPATH=src python3 -m lab_calib_ab.cli demo
 PYTHONPATH=src python3 -m lab_calib_ab.cli degraded
 PYTHONPATH=src python3 -m lab_calib_ab.cli assign --order-id ORD-901 --scope "热工校准 0.1级" --clerk CLK-12
+PYTHONPATH=src python3 -m lab_calib_ab.cli --db-path /tmp/lab_calib_ab.sqlite3 receipt --order-id ORD-901 --clerk CLK-12 --urgency EMERGENCY --now-epoch 1796699100
+PYTHONPATH=src python3 -m lab_calib_ab.cli --db-path /tmp/lab_calib_ab.sqlite3 receipt --get --order-id ORD-901
 PYTHONPATH=src python3 -m lab_calib_ab.cli breaker --retest-rate 0.14 --logits "2.5,-0.5,-1.2"
 PYTHONPATH=src python3 -m lab_calib_ab.cli eval --scenario-file sample_data/calib_eval_cohorts.json
 ```
@@ -51,8 +54,8 @@ curl -s http://127.0.0.1:20021/routes
 
 ## 目录结构
 
-- `configs/`：实验策略阈值（`calib_exp_policy.json`）与互斥域种子配置（`metro_layers_seed.json`）。
+- `configs/`：实验策略阈值（`calib_exp_policy.json`）、排期回执接单时限/时隙策略（`dispatch_receipt_policy.json`）与互斥域种子配置（`metro_layers_seed.json`）。
 - `docs/`：系统设计说明（`DESIGN.md`）与数据契约规范（`SPEC.md`）。
 - `sample_data/`：包含脏字符送检请求、高偏置复检遥测批与评测队列样本（均为 JSON）。
-- `src/lab_calib_ab/`：核心实现包与 SQLite WAL 持久化底座、CLI、HTTP 服务与端到端编排管线。
-- `tests/`：覆盖 8 个独立子包与端到端流程的 `unittest` 测试套件。
+- `src/lab_calib_ab/`：核心实现包与 SQLite WAL 持久化底座、CLI、HTTP 服务与端到端编排管线；`dispatch_receipt/` 为幂等排期推荐回执子包。
+- `tests/`：覆盖 8 个独立子包、回执签发不变量与端到端流程的 `unittest` 测试套件（`test_dispatch_receipt.py` 含并发/重试/换版钉扎/时限矩阵/HTTP 用例）。

@@ -34,7 +34,11 @@ ROUTE_CATALOG: tuple[dict[str, str], ...] = (
     {"method": "POST", "path": "/api/v1/registry/transition", "summary": "WAL optimistic-lock experiment transition"},
     {"method": "POST", "path": "/api/v1/ledger/export", "summary": "Atomic fsync+os.replace JSON ledger export"},
     {"method": "POST", "path": "/api/v1/guard/probe", "summary": "Offline SRM calibration, invariance & OOD probe"},
-    {"method": "POST", "path": "/api/v1/pipeline/dispatch", "summary": "End-to-end intake dispatch & ledger append"},
+    {"method": "POST", "path": "/api/v1/pipeline/dispatch", "summary": "End-to-end intake dispatch, receipt issuance & ledger append"},
+    {"method": "POST", "path": "/api/v1/dispatch/receipt", "summary": "Issue idempotent pinned scheduling recommendation receipt for one order"},
+    {"method": "POST", "path": "/api/v1/pipeline/receipt", "summary": "Alias of /api/v1/dispatch/receipt"},
+    {"method": "GET", "path": "/api/v1/dispatch/receipt", "summary": "Fetch the immutable receipt pinned for ?order_id="},
+    {"method": "GET", "path": "/api/v1/dispatch/receipts/{order_id}", "summary": "Fetch receipt and original-plan fulfillment status by order id"},
 )
 
 
@@ -126,9 +130,50 @@ class CalibrationRequestHandler(BaseHTTPRequestHandler):
                     },
                 )
                 return
+            if path == "/api/v1/dispatch/receipt":
+                order_id = str(query.get("order_id", [""])[0]).strip()
+                if not order_id:
+                    raise ValueError("order_id query parameter is required")
+                self._send_receipt_lookup(order_id)
+                return
+            if path == "/api/v1/receipt":
+                order_id = str(query.get("order_id", [""])[0]).strip()
+                if not order_id:
+                    raise ValueError("order_id query parameter is required")
+                self._send_receipt_lookup(order_id)
+                return
+            if path.startswith("/api/v1/dispatch/receipts/"):
+                order_id = path[len("/api/v1/dispatch/receipts/") :].strip("/")
+                if not order_id:
+                    raise ValueError("order_id path segment is required")
+                self._send_receipt_lookup(order_id)
+                return
+            if path.startswith("/api/v1/receipts/"):
+                order_id = path[len("/api/v1/receipts/") :].strip("/")
+                if not order_id:
+                    raise ValueError("order_id path segment is required")
+                self._send_receipt_lookup(order_id)
+                return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"route not found: {path}"})
         except (ValueError, KeyError, TypeError) as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+
+    def _send_receipt_lookup(self, order_id: str) -> None:
+        receipt = self.pipe.get_dispatch_receipt(order_id)
+        if receipt is None:
+            self._send_json(
+                HTTPStatus.NOT_FOUND,
+                {"error": f"dispatch receipt not found for order_id: {order_id}", "found": False},
+            )
+            return
+        try:
+            fulfillment = self.pipe.fulfill_dispatch_receipt(order_id)
+        except KeyError:
+            fulfillment = None
+        self._send_json(
+            HTTPStatus.OK,
+            {"found": True, "order_id": order_id, "receipt": receipt, "fulfillment": fulfillment},
+        )
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path
@@ -142,6 +187,13 @@ class CalibrationRequestHandler(BaseHTTPRequestHandler):
             "/api/v1/ledger/export": self._handle_ledger_export,
             "/api/v1/guard/probe": self._handle_guard_probe,
             "/api/v1/pipeline/dispatch": self._handle_pipeline_dispatch,
+            "/api/v1/dispatch/receipt": self._handle_dispatch_receipt,
+            "/api/v1/dispatch/receipts": self._handle_dispatch_receipt,
+            "/api/v1/dispatch/issue": self._handle_dispatch_receipt,
+            "/api/v1/dispatch/issue-receipt": self._handle_dispatch_receipt,
+            "/api/v1/pipeline/receipt": self._handle_dispatch_receipt,
+            "/api/v1/receipts": self._handle_dispatch_receipt,
+            "/api/v1/receipt/issue": self._handle_dispatch_receipt,
         }
         handler = handlers.get(path)
         if handler is None:
@@ -249,6 +301,40 @@ class CalibrationRequestHandler(BaseHTTPRequestHandler):
             logits=logits,
             auto_trip_registry=auto_trip,
         )
+
+    def _handle_dispatch_receipt(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Issue the idempotent pinned receipt; retries with the same order_id replay it."""
+        order_payload = body.get("order") if isinstance(body.get("order"), dict) else body
+        kwargs: dict[str, Any] = {}
+        if body.get("now") is not None:
+            kwargs["now"] = body["now"]
+        if body.get("now_epoch") is not None:
+            kwargs["now_epoch"] = body["now_epoch"]
+        if body.get("accept_deadline_at") is not None:
+            kwargs["accept_deadline_at"] = body["accept_deadline_at"]
+        raw_key = body.get("idempotency_key")
+        if raw_key is not None and str(raw_key).strip():
+            kwargs["idempotency_key"] = str(raw_key).strip()
+        header_key = self.headers.get("Idempotency-Key")
+        if header_key and not kwargs.get("idempotency_key"):
+            kwargs["idempotency_key"] = header_key.strip()
+        if "observed_retest_rate" in body and body["observed_retest_rate"] is not None:
+            kwargs["observed_retest_rate"] = float(body["observed_retest_rate"])
+        if "logits" in body and body["logits"] is not None:
+            raw_logits = body["logits"]
+            if not isinstance(raw_logits, list) or not raw_logits:
+                raise ValueError("logits must be a non-empty list")
+            kwargs["logits"] = tuple(float(value) for value in raw_logits)
+        if "feature_z_values" in body and body["feature_z_values"] is not None:
+            raw_z = body["feature_z_values"]
+            if not isinstance(raw_z, list):
+                raise ValueError("feature_z_values must be a list of floats")
+            kwargs["feature_z_values"] = tuple(float(value) for value in raw_z)
+        if "temperature" in body and body["temperature"] is not None:
+            kwargs["temperature"] = float(body["temperature"])
+        if "auto_trip_registry" in body:
+            kwargs["auto_trip_registry"] = bool(body["auto_trip_registry"])
+        return self.pipe.issue_dispatch_receipt(order_payload, **kwargs)
 
 
 def start_background_server(

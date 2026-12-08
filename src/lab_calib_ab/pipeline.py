@@ -8,22 +8,16 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from lab_calib_ab.calib_exp_registry import (
-    CalibrationExperimentRegistry,
-    TransitionRequest,
-)
+from lab_calib_ab.calib_exp_registry import CalibrationExperimentRegistry
 from lab_calib_ab.calib_guard_eval import CalibrationGuardEvaluator, GuardProbeConfig
 from lab_calib_ab.calib_srm_probe import CalibrationSrmProbe
 from lab_calib_ab.calib_wal_db import LabWalStorage
 from lab_calib_ab.cert_mutex_matrix import CertMutexMatrixArbitrator
+from lab_calib_ab.dispatch_receipt import ScheduleReceiptIssuer, load_receipt_policy
 from lab_calib_ab.metro_ab_ledger import MetrologyAbLedger
-from lab_calib_ab.metro_req_router import IntakeOrder, MetrologyRequestRouter
+from lab_calib_ab.metro_req_router import MetrologyRequestRouter
 from lab_calib_ab.metro_uplift_eval import CohortObservation, MetrologyUpliftEvaluator
-from lab_calib_ab.retest_breaker_gate import (
-    BreakerPolicyConfig,
-    BreakerSignalInput,
-    RetestBreakerGate,
-)
+from lab_calib_ab.retest_breaker_gate import BreakerPolicyConfig, RetestBreakerGate
 
 
 def default_repo_root() -> Path:
@@ -56,6 +50,7 @@ class CalibrationPipeline:
         policy_path: str | Path | None = None,
         seed_path: str | Path | None = None,
         export_dir: str | Path | None = None,
+        receipt_policy_path: str | Path | None = None,
     ) -> None:
         self.policy = load_policy_settings(policy_path)
         self.export_dir = Path(
@@ -109,6 +104,43 @@ class CalibrationPipeline:
             uplift_eval=self.uplift_eval,
         )
 
+        receipt_policy_target = (
+            receipt_policy_path
+            or self.policy.get("dispatch_receipt_policy_path")
+            or (default_repo_root() / "configs" / "dispatch_receipt_policy.json")
+        )
+        self.receipt_policy = load_receipt_policy(receipt_policy_target)
+        self.receipt_issuer = ScheduleReceiptIssuer(
+            storage=self.storage,
+            router=self.router,
+            arbitrator=self.arbitrator,
+            breaker=self.breaker,
+            ledger=self.ledger,
+            registry=self.registry,
+            policy=self.receipt_policy,
+        )
+
+    def issue_dispatch_receipt(
+        self,
+        order_payload: dict[str, Any],
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Issue (or idempotently replay) the pinned scheduling recommendation receipt."""
+        return self.receipt_issuer.issue(order_payload, **kwargs).to_dict()
+
+    def get_dispatch_receipt(self, order_id: str) -> dict[str, Any] | None:
+        """Fetch the immutable receipt originally issued for an order (version-pinned)."""
+        receipt = self.receipt_issuer.get_receipt(order_id)
+        return receipt.to_dict() if receipt is not None else None
+
+    def fulfill_dispatch_receipt(self, order_id: str) -> dict[str, Any]:
+        """Return the original plan the issued receipt must still be honored under."""
+        return self.receipt_issuer.fulfill_receipt(order_id)
+
+    # Short aliases for callers that prefer the receipt-domain vocabulary.
+    issue_receipt = issue_dispatch_receipt
+    get_receipt = get_dispatch_receipt
+
     def dispatch_order(
         self,
         order_payload: dict[str, Any],
@@ -116,71 +148,26 @@ class CalibrationPipeline:
         logits: tuple[float, ...] = (3.4, 0.3, -1.1),
         auto_trip_registry: bool = False,
     ) -> dict[str, Any]:
-        """Run full intake -> route -> mutex arbitrate -> breaker -> hash-chained ledger."""
-        order = IntakeOrder.from_payload(order_payload)
-        snap = self.registry.snapshot()
-        specs = [rec.to_window_spec() for rec in snap.experiments]
-        routing = self.router.route_order(order, specs)
-        arbitration = self.arbitrator.arbitrate_windows(
-            routing.eligible_experiments,
-            config_hash=snap.config_hash,
-        )
+        """Dispatch one order and issue its idempotent scheduling recommendation receipt.
 
-        baseline_arm = str(self.policy.get("control_baseline_arm", "control_baseline"))
-        primary_verdict = arbitration.domain_verdicts[0] if arbitration.domain_verdicts else None
-        target_exp = primary_verdict.winner.exp_code if primary_verdict else "BASELINE_ONLY"
-        target_arm = primary_verdict.winner.treatment_arm if primary_verdict else baseline_arm
+        The receipt issuer re-validates the live registry/breaker state at issuance,
+        pins the winning experiment version and config_hash, and commits the
+        receipt together with exactly one hash-chained 分流台账 record per
+        order_id. Repeated submissions and disconnected retries return the
+        original receipt with ``replayed=True`` and append no ledger row.
 
-        sig = BreakerSignalInput(
-            exp_code=target_exp,
-            candidate_arm=target_arm,
+        The returned document is a superset of the legacy dispatch result
+        (``routing`` / ``arbitration`` / ``breaker`` / ``ledger_entry`` /
+        ``registry_trip_receipt``) plus ``receipt``, ``outcome`` and ``replayed``.
+        """
+        result = self.receipt_issuer.issue(
+            order_payload,
             observed_retest_rate=observed_retest_rate,
             logits=tuple(logits),
-            feature_z_values=order.telemetry_features,
             temperature=float(self.policy.get("helmholtz_temperature", 1.0)),
+            auto_trip_registry=auto_trip_registry,
         )
-        breaker_res = self.breaker.evaluate(sig, config_hash=snap.config_hash)
-
-        event_kind = "BREAKER_TRIP" if breaker_res.tripped else "ASSIGNMENT"
-        ledger_rec = self.ledger.append_event(
-            event_type=event_kind,
-            order_id=order.order_id,
-            exp_code=target_exp,
-            assigned_arm=breaker_res.active_arm,
-            config_hash=snap.config_hash,
-            payload={
-                "discipline": routing.scope_profile.discipline_code,
-                "uncertainty_class": routing.scope_profile.uncertainty_class,
-                "tripped": breaker_res.tripped,
-                "ood_rejected": breaker_res.ood_rejected,
-                "reasons": list(breaker_res.trigger_reasons),
-            },
-        )
-
-        trip_receipt: dict[str, Any] | None = None
-        if auto_trip_registry and breaker_res.tripped and primary_verdict is not None:
-            exp_rec = next((r for r in snap.experiments if r.exp_code == target_exp), None)
-            if exp_rec is not None and exp_rec.status == "ACTIVE":
-                receipt = self.registry.apply_transition(
-                    TransitionRequest(
-                        exp_code=target_exp,
-                        action="TRIP",
-                        expected_version=exp_rec.version,
-                        reason=";".join(breaker_res.trigger_reasons) or "breaker_trip",
-                    )
-                )
-                trip_receipt = receipt.to_dict()
-
-        return {
-            "order_id": order.order_id,
-            "config_hash": snap.config_hash,
-            "active_arm": breaker_res.active_arm,
-            "routing": routing.to_dict(),
-            "arbitration": arbitration.to_dict(),
-            "breaker": breaker_res.to_dict(),
-            "ledger_entry": ledger_rec.to_dict(),
-            "registry_trip_receipt": trip_receipt,
-        }
+        return result.to_dict()
 
     def run_demo_workflow(self) -> dict[str, Any]:
         """Execute end-to-end sample workflow using bundled dirty intake & telemetry feeds."""

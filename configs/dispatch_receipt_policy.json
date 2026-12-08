@@ -1,0 +1,15 @@
+{
+  "policy_version": "2026.12.8-receipt-v1",
+  "description": "派单排期推荐回执：接单时限 SLA、改约/常规排期时间网格与去向决策策略",
+  "acceptance_sla_seconds": {
+    "NORMAL": 172800,
+    "EXPEDITED": 3600,
+    "EMERGENCY": 900
+  },
+  "reschedule_lead_seconds": 3600,
+  "regular_slot_lead_seconds": 900,
+  "slot_duration_seconds": 1800,
+  "slot_grid_seconds": 1800,
+  "regular_arm": "control_baseline",
+  "baseline_exp_code": "BASELINE_ONLY"
+}

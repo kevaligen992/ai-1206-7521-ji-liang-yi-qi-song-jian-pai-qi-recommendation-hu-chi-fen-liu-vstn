@@ -105,6 +105,34 @@ class LabWalStorage:
         reason_text TEXT NOT NULL,
         created_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS calib_dispatch_receipts (
+        receipt_id TEXT PRIMARY KEY,
+        order_id TEXT NOT NULL UNIQUE,
+        idempotency_key TEXT,
+        receipt_status TEXT NOT NULL,
+        outcome TEXT NOT NULL,
+        destination TEXT NOT NULL,
+        exp_code TEXT NOT NULL,
+        assigned_arm TEXT NOT NULL,
+        experiment_version INTEGER,
+        config_hash TEXT NOT NULL,
+        plan_json TEXT NOT NULL,
+        decision_json TEXT NOT NULL,
+        ledger_seq_id INTEGER NOT NULL,
+        ledger_digest TEXT NOT NULL,
+        request_epoch INTEGER NOT NULL,
+        dispatch_epoch INTEGER NOT NULL,
+        accept_deadline_epoch INTEGER,
+        deadline_expired INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+    );
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_dispatch_receipts_idem_key
+        ON calib_dispatch_receipts(idempotency_key) WHERE idempotency_key IS NOT NULL;
+
+    CREATE INDEX IF NOT EXISTS idx_dispatch_receipts_config_hash
+        ON calib_dispatch_receipts(config_hash);
     """
 
     def __init__(self, db_path: str | Path | None = None) -> None:
